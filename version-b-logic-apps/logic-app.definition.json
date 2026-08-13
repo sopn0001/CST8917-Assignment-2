@@ -1,0 +1,232 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "description": "Reference definition for expense-approval-workflow. Import or rebuild in the designer using SETUP.md — connection references must be rebound in your subscription.",
+  "parameters": {
+    "$connections": {
+      "defaultValue": {},
+      "type": "Object"
+    },
+    "ValidateExpenseUrl": {
+      "defaultValue": "https://YOUR-FUNCTION-APP.azurewebsites.net/api/validate-expense",
+      "type": "String"
+    },
+    "ApprovalTimeoutMinutes": {
+      "defaultValue": 2,
+      "type": "Int"
+    }
+  },
+  "triggers": {
+    "When_messages_are_available_in_a_queue": {
+      "type": "ServiceBus",
+      "inputs": {
+        "parameters": {
+          "queueName": "expense-requests"
+        },
+        "serviceProviderConfiguration": {
+          "connectionName": "serviceBus",
+          "operationId": "receiveQueueMessages",
+          "serviceProviderId": "/serviceProviders/serviceBus"
+        }
+      },
+      "splitOn": "@triggerBody()"
+    }
+  },
+  "actions": {
+    "Parse_Expense": {
+      "type": "ParseJson",
+      "inputs": {
+        "content": "@json(triggerBody()?['contentData'])",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "employeeName": { "type": "string" },
+            "employeeEmail": { "type": "string" },
+            "amount": { "type": "number" },
+            "category": { "type": "string" },
+            "description": { "type": "string" },
+            "managerEmail": { "type": "string" },
+            "expenseId": { "type": "string" }
+          }
+        }
+      },
+      "runAfter": {}
+    },
+    "Validate_Expense": {
+      "type": "Http",
+      "inputs": {
+        "method": "POST",
+        "uri": "@parameters('ValidateExpenseUrl')",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "@body('Parse_Expense')"
+      },
+      "runAfter": {
+        "Parse_Expense": ["Succeeded"]
+      },
+      "runtimeConfiguration": {
+        "contentTransfer": {
+          "transferMode": "Chunked"
+        }
+      }
+    },
+    "Parse_Validation": {
+      "type": "ParseJson",
+      "inputs": {
+        "content": "@body('Validate_Expense')",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "valid": { "type": "boolean" },
+            "errors": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "autoApprove": { "type": "boolean" },
+            "requiresManagerApproval": { "type": "boolean" },
+            "normalized": { "type": "object" }
+          }
+        }
+      },
+      "runAfter": {
+        "Validate_Expense": ["Succeeded", "Failed"]
+      }
+    },
+    "Initialize_finalStatus": {
+      "type": "InitializeVariable",
+      "inputs": {
+        "variables": [
+          {
+            "name": "finalStatus",
+            "type": "string",
+            "value": ""
+          }
+        ]
+      },
+      "runAfter": {
+        "Parse_Validation": ["Succeeded"]
+      }
+    },
+    "Initialize_reason": {
+      "type": "InitializeVariable",
+      "inputs": {
+        "variables": [
+          {
+            "name": "reason",
+            "type": "string",
+            "value": ""
+          }
+        ]
+      },
+      "runAfter": {
+        "Initialize_finalStatus": ["Succeeded"]
+      }
+    },
+    "IF_Valid": {
+      "type": "If",
+      "expression": {
+        "and": [
+          {
+            "equals": [
+              "@body('Parse_Validation')?['valid']",
+              true
+            ]
+          }
+        ]
+      },
+      "actions": {
+        "IF_AutoApprove": {
+          "type": "If",
+          "expression": {
+            "and": [
+              {
+                "equals": [
+                  "@body('Parse_Validation')?['autoApprove']",
+                  true
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "Set_status_approved_auto": {
+              "type": "SetVariable",
+              "inputs": {
+                "name": "finalStatus",
+                "value": "approved"
+              }
+            },
+            "Set_reason_auto": {
+              "type": "SetVariable",
+              "inputs": {
+                "name": "reason",
+                "value": "Auto-approved: amount under $100"
+              },
+              "runAfter": {
+                "Set_status_approved_auto": ["Succeeded"]
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Manager_Approval_Race": {
+                "type": "Scope",
+                "actions": {
+                  "NOTE": {
+                    "type": "Compose",
+                    "inputs": "Rebuild this scope in the designer as a Parallel branch: (1) Wait for an HTTP request + email manager (2) Delay for ApprovalTimeoutMinutes then set escalated. See SETUP.md."
+                  }
+                }
+              }
+            }
+          },
+          "runAfter": {}
+        },
+        "Finalize_Email_And_Topic": {
+          "type": "Scope",
+          "actions": {
+            "NOTE_Finalize": {
+              "type": "Compose",
+              "inputs": "Send Outlook email to employeeEmail, then publish to topic expense-outcomes with custom property status=finalStatus. Wire connectors in the portal."
+            }
+          },
+          "runAfter": {
+            "IF_AutoApprove": ["Succeeded"]
+          }
+        }
+      },
+      "else": {
+        "actions": {
+          "Set_status_validation_error": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "finalStatus",
+              "value": "rejected"
+            }
+          },
+          "Set_reason_validation": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "reason",
+              "value": "@join(body('Parse_Validation')?['errors'], '; ')"
+            },
+            "runAfter": {
+              "Set_status_validation_error": ["Succeeded"]
+            }
+          },
+          "Email_Validation_Failure": {
+            "type": "Compose",
+            "inputs": "Send email to employee explaining validation errors. Do not publish to outcome topic (or publish rejected — document your choice).",
+            "runAfter": {
+              "Set_reason_validation": ["Succeeded"]
+            }
+          }
+        }
+      },
+      "runAfter": {
+        "Initialize_reason": ["Succeeded"]
+      }
+    }
+  },
+  "outputs": {}
+}

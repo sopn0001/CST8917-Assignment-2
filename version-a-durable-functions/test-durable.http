@@ -1,0 +1,138 @@
+### Version A — Durable Functions expense approval tests
+### Requires: Azurite + Function App running locally (default http://localhost:7071)
+### Extension: REST Client (VS Code / Cursor)
+
+@baseUrl = http://localhost:7071/api
+
+### =============================================================================
+### Scenario 1: Valid expense under $100 → Auto-approved
+### =============================================================================
+# @name submitAutoApprove
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Alice Chen",
+  "employeeEmail": "alice.chen@example.com",
+  "amount": 45.50,
+  "category": "meals",
+  "description": "Client lunch downtown",
+  "managerEmail": "manager@example.com"
+}
+
+### Poll status (replace instance id from submit response if needed)
+@instanceAuto = {{submitAutoApprove.response.body.$.id}}
+GET {{baseUrl}}/expenses/{{instanceAuto}}/status
+
+### =============================================================================
+### Scenario 2: Valid expense >= $100, manager approves → Approved
+### =============================================================================
+# @name submitManagerApprove
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Bob Rivera",
+  "employeeEmail": "bob.rivera@example.com",
+  "amount": 250.00,
+  "category": "travel",
+  "description": "Flight to Toronto conference",
+  "managerEmail": "manager@example.com",
+  "approvalTimeoutMinutes": 10
+}
+
+### Wait a moment for orchestrator to enter waiting state, then approve
+@instanceApprove = {{submitManagerApprove.response.body.$.id}}
+POST {{baseUrl}}/expenses/{{instanceApprove}}/decision
+Content-Type: application/json
+
+{
+  "approved": true,
+  "comment": "Approved — conference travel is budgeted"
+}
+
+GET {{baseUrl}}/expenses/{{instanceApprove}}/status
+
+### =============================================================================
+### Scenario 3: Valid expense >= $100, manager rejects → Rejected
+### =============================================================================
+# @name submitManagerReject
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Carol Nguyen",
+  "employeeEmail": "carol.nguyen@example.com",
+  "amount": 180.00,
+  "category": "equipment",
+  "description": "Standing desk",
+  "managerEmail": "manager@example.com",
+  "approvalTimeoutMinutes": 10
+}
+
+@instanceReject = {{submitManagerReject.response.body.$.id}}
+POST {{baseUrl}}/expenses/{{instanceReject}}/decision
+Content-Type: application/json
+
+{
+  "approved": false,
+  "comment": "Rejected — use existing office furniture first"
+}
+
+GET {{baseUrl}}/expenses/{{instanceReject}}/status
+
+### =============================================================================
+### Scenario 4: Valid expense >= $100, no manager response → Escalated
+### Uses a 1-minute timeout. Poll status after ~70 seconds.
+### =============================================================================
+# @name submitEscalate
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Dana Patel",
+  "employeeEmail": "dana.patel@example.com",
+  "amount": 500.00,
+  "category": "software",
+  "description": "Annual IDE license",
+  "managerEmail": "manager@example.com",
+  "approvalTimeoutMinutes": 1
+}
+
+### After timeout elapses (do not call /decision):
+@instanceEscalate = {{submitEscalate.response.body.$.id}}
+GET {{baseUrl}}/expenses/{{instanceEscalate}}/status
+
+### =============================================================================
+### Scenario 5: Missing required fields → Validation error
+### =============================================================================
+# @name submitMissing
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Eve Torres",
+  "amount": 75.00
+}
+
+@instanceMissing = {{submitMissing.response.body.$.id}}
+GET {{baseUrl}}/expenses/{{instanceMissing}}/status
+
+### =============================================================================
+### Scenario 6: Invalid category → Validation error
+### =============================================================================
+# @name submitInvalidCategory
+POST {{baseUrl}}/expenses/submit
+Content-Type: application/json
+
+{
+  "employeeName": "Frank Wu",
+  "employeeEmail": "frank.wu@example.com",
+  "amount": 60.00,
+  "category": "entertainment",
+  "description": "Team outing",
+  "managerEmail": "manager@example.com"
+}
+
+@instanceInvalid = {{submitInvalidCategory.response.body.$.id}}
+GET {{baseUrl}}/expenses/{{instanceInvalid}}/status

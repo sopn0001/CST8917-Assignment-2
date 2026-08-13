@@ -1,0 +1,146 @@
+### Version B — Logic Apps + Service Bus tests
+###
+### Part A: Local validation function (no Azure required)
+### Part B: End-to-end via Service Bus queue (requires Azure resources + Logic App)
+###
+### Extension: REST Client (VS Code / Cursor)
+
+@baseUrl = http://localhost:7071/api
+
+### =============================================================================
+### Health
+### =============================================================================
+GET {{baseUrl}}/health
+
+### =============================================================================
+### Part A — validate-expense (Azure Function only)
+### =============================================================================
+
+### Scenario 1: Valid expense under $100 → autoApprove=true
+POST {{baseUrl}}/validate-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Alice Chen",
+  "employeeEmail": "alice.chen@example.com",
+  "amount": 45.50,
+  "category": "meals",
+  "description": "Client lunch downtown",
+  "managerEmail": "manager@example.com"
+}
+
+### Scenario 2/3/4 prep: Valid expense >= $100 → requiresManagerApproval=true
+POST {{baseUrl}}/validate-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Bob Rivera",
+  "employeeEmail": "bob.rivera@example.com",
+  "amount": 250.00,
+  "category": "travel",
+  "description": "Flight to Toronto conference",
+  "managerEmail": "manager@example.com"
+}
+
+### Scenario 5: Missing required fields → validation error (HTTP 400)
+POST {{baseUrl}}/validate-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Eve Torres",
+  "amount": 75.00
+}
+
+### Scenario 6: Invalid category → validation error (HTTP 400)
+POST {{baseUrl}}/validate-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Frank Wu",
+  "employeeEmail": "frank.wu@example.com",
+  "amount": 60.00,
+  "category": "entertainment",
+  "description": "Team outing",
+  "managerEmail": "manager@example.com"
+}
+
+### =============================================================================
+### Part B — Enqueue to Service Bus (triggers Logic App in Azure)
+### Requires SERVICE_BUS_CONNECTION_STRING in local.settings.json
+### After enqueue: watch Logic App run history + topic subscription counts
+### =============================================================================
+
+### E2E Scenario 1: Auto-approve (< $100)
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Alice Chen",
+  "employeeEmail": "alice.chen@example.com",
+  "amount": 45.50,
+  "category": "meals",
+  "description": "Client lunch downtown",
+  "managerEmail": "manager@example.com"
+}
+
+### E2E Scenario 2: Manager approval path (>= $100)
+### After Logic App emails the manager, open Approve link (or POST to webhook URL)
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Bob Rivera",
+  "employeeEmail": "bob.rivera@example.com",
+  "amount": 250.00,
+  "category": "travel",
+  "description": "Flight to Toronto conference",
+  "managerEmail": "manager@example.com"
+}
+
+### E2E Scenario 3: Manager rejection path
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Carol Nguyen",
+  "employeeEmail": "carol.nguyen@example.com",
+  "amount": 180.00,
+  "category": "equipment",
+  "description": "Standing desk",
+  "managerEmail": "manager@example.com"
+}
+
+### E2E Scenario 4: Escalation (do not click Approve/Reject; wait for Delay timeout)
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Dana Patel",
+  "employeeEmail": "dana.patel@example.com",
+  "amount": 500.00,
+  "category": "software",
+  "description": "Annual IDE license",
+  "managerEmail": "manager@example.com"
+}
+
+### E2E Scenario 5: Missing fields (Logic App should take validation-error path)
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Eve Torres",
+  "amount": 75.00
+}
+
+### E2E Scenario 6: Invalid category
+POST {{baseUrl}}/submit-expense
+Content-Type: application/json
+
+{
+  "employeeName": "Frank Wu",
+  "employeeEmail": "frank.wu@example.com",
+  "amount": 60.00,
+  "category": "entertainment",
+  "description": "Team outing",
+  "managerEmail": "manager@example.com"
+}

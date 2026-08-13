@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.python_packages/
+local.settings.json
+.azurite/
+__azurite*
+.DS_Store
+.vscode/
+*.log
+.idea/
+node_modules/
+.env
