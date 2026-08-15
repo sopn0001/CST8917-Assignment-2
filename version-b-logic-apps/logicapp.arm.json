@@ -1,0 +1,303 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "logicAppName": { "type": "string" },
+    "location": { "type": "string" },
+    "serviceBusConnectionString": { "type": "securestring" },
+    "validateExpenseUrl": { "type": "string" },
+    "notifyEmployeeUrl": { "type": "string" },
+    "publishOutcomeUrl": { "type": "string" },
+    "approvalTimeoutMinutes": { "type": "int", "defaultValue": 2 }
+  },
+  "variables": {
+    "sbConnectionName": "[concat('servicebus-', parameters('logicAppName'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Web/connections",
+      "apiVersion": "2016-06-01",
+      "name": "[variables('sbConnectionName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "displayName": "expense-servicebus",
+        "api": {
+          "id": "[concat(subscription().id, '/providers/Microsoft.Web/locations/', parameters('location'), '/managedApis/servicebus')]"
+        },
+        "parameterValues": {
+          "connectionString": "[parameters('serviceBusConnectionString')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[parameters('logicAppName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/connections', variables('sbConnectionName'))]"
+      ],
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "$connections": { "defaultValue": {}, "type": "Object" }
+          },
+          "triggers": {
+            "When_a_message_is_received_in_a_queue": {
+              "type": "ApiConnection",
+              "inputs": {
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['servicebus']['connectionId']"
+                  }
+                },
+                "method": "get",
+                "path": "/@{encodeURIComponent(encodeURIComponent('expense-requests'))}/messages/head",
+                "queries": { "queueType": "Main" }
+              },
+              "recurrence": { "frequency": "Second", "interval": 15 }
+            }
+          },
+          "actions": {
+            "Parse_Expense": {
+              "type": "ParseJson",
+              "inputs": {
+                "content": "@json(base64ToString(triggerBody()?['ContentData']))",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "employeeName": { "type": "string" },
+                    "employeeEmail": { "type": "string" },
+                    "amount": {},
+                    "category": { "type": "string" },
+                    "description": { "type": "string" },
+                    "managerEmail": { "type": "string" },
+                    "expenseId": { "type": "string" }
+                  }
+                }
+              },
+              "runAfter": {}
+            },
+            "Initialize_finalStatus": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  { "name": "finalStatus", "type": "string", "value": "" }
+                ]
+              },
+              "runAfter": { "Parse_Expense": ["Succeeded"] }
+            },
+            "Initialize_reason": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  { "name": "reason", "type": "string", "value": "" }
+                ]
+              },
+              "runAfter": { "Initialize_finalStatus": ["Succeeded"] }
+            },
+            "Validate_Expense": {
+              "type": "Http",
+              "inputs": {
+                "method": "POST",
+                "uri": "[parameters('validateExpenseUrl')]",
+                "headers": { "Content-Type": "application/json" },
+                "body": "@body('Parse_Expense')"
+              },
+              "runAfter": { "Initialize_reason": ["Succeeded"] }
+            },
+            "Parse_Validation": {
+              "type": "ParseJson",
+              "inputs": {
+                "content": "@body('Validate_Expense')",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": { "type": "boolean" },
+                    "errors": { "type": "array", "items": { "type": "string" } },
+                    "autoApprove": { "type": "boolean" },
+                    "requiresManagerApproval": { "type": "boolean" }
+                  }
+                }
+              },
+              "runAfter": { "Validate_Expense": ["Succeeded"] }
+            },
+            "Route_Expense": {
+              "type": "If",
+              "expression": {
+                "and": [{ "equals": ["@body('Parse_Validation')?['valid']", true] }]
+              },
+              "runAfter": { "Parse_Validation": ["Succeeded"] },
+              "actions": {
+                "Auto_or_Manager": {
+                  "type": "If",
+                  "expression": {
+                    "and": [{ "equals": ["@body('Parse_Validation')?['autoApprove']", true] }]
+                  },
+                  "actions": {
+                    "Set_status_auto": {
+                      "type": "SetVariable",
+                      "inputs": { "name": "finalStatus", "value": "approved" }
+                    },
+                    "Set_reason_auto": {
+                      "type": "SetVariable",
+                      "inputs": {
+                        "name": "reason",
+                        "value": "Auto-approved: amount under $100"
+                      },
+                      "runAfter": { "Set_status_auto": ["Succeeded"] }
+                    }
+                  },
+                  "else": {
+                    "actions": {
+                      "Notify_Manager_Pending": {
+                        "type": "Http",
+                        "inputs": {
+                          "method": "POST",
+                          "uri": "[parameters('notifyEmployeeUrl')]",
+                          "headers": { "Content-Type": "application/json" },
+                          "body": {
+                            "employeeName": "Manager",
+                            "employeeEmail": "@{body('Parse_Expense')?['managerEmail']}",
+                            "status": "pending_approval",
+                            "reason": "Manager approval required. In Portal, replace the Delay with Wait-for-HTTP to approve/reject live; otherwise this run escalates after the timeout.",
+                            "amount": "@{body('Parse_Expense')?['amount']}",
+                            "category": "@{body('Parse_Expense')?['category']}",
+                            "description": "@{body('Parse_Expense')?['description']}"
+                          }
+                        }
+                      },
+                      "Approval_Timeout_Delay": {
+                        "type": "Wait",
+                        "inputs": {
+                          "interval": {
+                            "count": "[parameters('approvalTimeoutMinutes')]",
+                            "unit": "Minute"
+                          }
+                        },
+                        "runAfter": { "Notify_Manager_Pending": ["Succeeded", "Failed"] }
+                      },
+                      "Set_escalated": {
+                        "type": "SetVariable",
+                        "inputs": { "name": "finalStatus", "value": "escalated" },
+                        "runAfter": { "Approval_Timeout_Delay": ["Succeeded"] }
+                      },
+                      "Set_reason_escalated": {
+                        "type": "SetVariable",
+                        "inputs": {
+                          "name": "reason",
+                          "value": "No manager decision within timeout; auto-approved and flagged as escalated"
+                        },
+                        "runAfter": { "Set_escalated": ["Succeeded"] }
+                      }
+                    }
+                  },
+                  "runAfter": {}
+                },
+                "Finalize_Notify": {
+                  "type": "Http",
+                  "runAfter": { "Auto_or_Manager": ["Succeeded"] },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[parameters('notifyEmployeeUrl')]",
+                    "headers": { "Content-Type": "application/json" },
+                    "body": {
+                      "employeeName": "@{body('Parse_Expense')?['employeeName']}",
+                      "employeeEmail": "@{body('Parse_Expense')?['employeeEmail']}",
+                      "status": "@{variables('finalStatus')}",
+                      "reason": "@{variables('reason')}",
+                      "amount": "@{body('Parse_Expense')?['amount']}",
+                      "category": "@{body('Parse_Expense')?['category']}",
+                      "description": "@{body('Parse_Expense')?['description']}"
+                    }
+                  }
+                },
+                "Finalize_Publish_If_Outcome": {
+                  "type": "If",
+                  "runAfter": { "Finalize_Notify": ["Succeeded", "Failed"] },
+                  "expression": {
+                    "or": [
+                      { "equals": ["@variables('finalStatus')", "approved"] },
+                      { "equals": ["@variables('finalStatus')", "rejected"] },
+                      { "equals": ["@variables('finalStatus')", "escalated"] }
+                    ]
+                  },
+                  "actions": {
+                    "Finalize_Publish": {
+                      "type": "Http",
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "[parameters('publishOutcomeUrl')]",
+                        "headers": { "Content-Type": "application/json" },
+                        "body": {
+                          "expenseId": "@{body('Parse_Expense')?['expenseId']}",
+                          "employeeName": "@{body('Parse_Expense')?['employeeName']}",
+                          "employeeEmail": "@{body('Parse_Expense')?['employeeEmail']}",
+                          "amount": "@{body('Parse_Expense')?['amount']}",
+                          "category": "@{body('Parse_Expense')?['category']}",
+                          "description": "@{body('Parse_Expense')?['description']}",
+                          "managerEmail": "@{body('Parse_Expense')?['managerEmail']}",
+                          "status": "@{variables('finalStatus')}",
+                          "reason": "@{variables('reason')}"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Set_status_invalid": {
+                    "type": "SetVariable",
+                    "inputs": { "name": "finalStatus", "value": "rejected" }
+                  },
+                  "Set_reason_invalid": {
+                    "type": "SetVariable",
+                    "inputs": {
+                      "name": "reason",
+                      "value": "@join(body('Parse_Validation')?['errors'], '; ')"
+                    },
+                    "runAfter": { "Set_status_invalid": ["Succeeded"] }
+                  },
+                  "Notify_Invalid": {
+                    "type": "Http",
+                    "runAfter": { "Set_reason_invalid": ["Succeeded"] },
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "[parameters('notifyEmployeeUrl')]",
+                      "headers": { "Content-Type": "application/json" },
+                      "body": {
+                        "employeeName": "@{coalesce(body('Parse_Expense')?['employeeName'], 'Employee')}",
+                        "employeeEmail": "@{coalesce(body('Parse_Expense')?['employeeEmail'], 'unknown@example.com')}",
+                        "status": "rejected",
+                        "reason": "@{variables('reason')}",
+                        "amount": "@{body('Parse_Expense')?['amount']}",
+                        "category": "@{body('Parse_Expense')?['category']}",
+                        "description": "@{body('Parse_Expense')?['description']}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "outputs": {}
+        },
+        "parameters": {
+          "$connections": {
+            "value": {
+              "servicebus": {
+                "connectionId": "[resourceId('Microsoft.Web/connections', variables('sbConnectionName'))]",
+                "connectionName": "[variables('sbConnectionName')]",
+                "id": "[concat(subscription().id, '/providers/Microsoft.Web/locations/', parameters('location'), '/managedApis/servicebus')]"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

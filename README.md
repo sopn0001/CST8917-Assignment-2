@@ -10,6 +10,12 @@
 
 ---
 
+## Demo Video
+
+🎥 [Watch Demo Video](https://www.youtube.com/watch?v=SPZUjffuQ8I)
+
+---
+
 ## Version A Summary — Azure Durable Functions
 
 Version A implements the expense approval pipeline as a **code-first orchestration** using the Azure Durable Functions Python v2 model (`df.DFApp`).

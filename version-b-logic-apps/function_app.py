@@ -130,7 +130,8 @@ def validate_expense(req: func.HttpRequest) -> func.HttpResponse:
         )
 
     result = validate_payload(expense)
-    status_code = 200 if result["valid"] else 400
+    # Always HTTP 200 so Logic Apps can branch on body.valid without treating
+    # validation failures as connector/action failures.
     logging.info(
         "Validation result: valid=%s autoApprove=%s requiresManager=%s errors=%s",
         result["valid"],
@@ -141,7 +142,7 @@ def validate_expense(req: func.HttpRequest) -> func.HttpResponse:
     return func.HttpResponse(
         json.dumps(result),
         mimetype="application/json",
-        status_code=status_code,
+        status_code=200,
     )
 
 
@@ -223,6 +224,130 @@ def submit_expense(req: func.HttpRequest) -> func.HttpResponse:
                 "queue": queue_name,
             }
         ),
+        mimetype="application/json",
+        status_code=202,
+    )
+
+
+# =============================================================================
+# notify-employee — Called by Logic App (email simulation / optional SendGrid)
+# =============================================================================
+@app.function_name(name="notify-employee")
+@app.route(route="notify-employee", methods=["POST"])
+def notify_employee(req: func.HttpRequest) -> func.HttpResponse:
+    """
+    Send (or simulate) the employee notification email.
+    Body: { employeeName, employeeEmail, status, reason, amount, category, description }
+    """
+    logging.info("notify-employee triggered")
+    try:
+        payload = req.get_json()
+    except ValueError:
+        return func.HttpResponse(
+            json.dumps({"error": "Invalid JSON in request body"}),
+            mimetype="application/json",
+            status_code=400,
+        )
+
+    employee_email = payload.get("employeeEmail", "unknown")
+    employee_name = payload.get("employeeName", "Employee")
+    status = payload.get("status", "unknown")
+    reason = payload.get("reason", "N/A")
+    amount = payload.get("amount", "N/A")
+    category = payload.get("category", "N/A")
+    description = payload.get("description", "N/A")
+
+    subject = f"[Expense {str(status).upper()}] {description}"
+    body = (
+        f"Hello {employee_name},\n\n"
+        f"Your expense request has a final status of: {str(status).upper()}.\n\n"
+        f"Amount: ${amount}\n"
+        f"Category: {category}\n"
+        f"Description: {description}\n"
+        f"Details: {reason}\n\n"
+        f"— Expense Approval Pipeline (Version B / Logic Apps)\n"
+    )
+    logging.info(
+        "EMAIL NOTIFICATION (simulated)\nTo: %s\nSubject: %s\n%s",
+        employee_email,
+        subject,
+        body,
+    )
+    return func.HttpResponse(
+        json.dumps(
+            {
+                "notified": True,
+                "to": employee_email,
+                "subject": subject,
+                "status": status,
+                "mode": "log",
+            }
+        ),
+        mimetype="application/json",
+        status_code=200,
+    )
+
+
+# =============================================================================
+# publish-outcome — Publish final status to Service Bus topic
+# =============================================================================
+@app.function_name(name="publish-outcome")
+@app.route(route="publish-outcome", methods=["POST"])
+def publish_outcome(req: func.HttpRequest) -> func.HttpResponse:
+    """
+    Publish an outcome message to the expense-outcomes topic with a 'status' property
+    used by filtered subscriptions (approved / rejected / escalated).
+    """
+    logging.info("publish-outcome triggered")
+    try:
+        payload = req.get_json()
+    except ValueError:
+        return func.HttpResponse(
+            json.dumps({"error": "Invalid JSON in request body"}),
+            mimetype="application/json",
+            status_code=400,
+        )
+
+    status = str(payload.get("status", "")).lower()
+    if status not in {"approved", "rejected", "escalated"}:
+        return func.HttpResponse(
+            json.dumps({"error": "status must be approved, rejected, or escalated"}),
+            mimetype="application/json",
+            status_code=400,
+        )
+
+    connection = os.environ.get("SERVICE_BUS_CONNECTION_STRING")
+    topic_name = os.environ.get("EXPENSE_TOPIC_NAME", "expense-outcomes")
+    if not connection:
+        return func.HttpResponse(
+            json.dumps({"error": "SERVICE_BUS_CONNECTION_STRING is not configured"}),
+            mimetype="application/json",
+            status_code=500,
+        )
+
+    try:
+        from azure.servicebus import ServiceBusClient, ServiceBusMessage
+
+        with ServiceBusClient.from_connection_string(connection) as client:
+            sender = client.get_topic_sender(topic_name=topic_name)
+            with sender:
+                msg = ServiceBusMessage(
+                    json.dumps(payload),
+                    content_type="application/json",
+                    subject=status,
+                )
+                msg.application_properties = {"status": status}
+                sender.send_messages(msg)
+    except Exception as exc:  # noqa: BLE001
+        logging.exception("Failed to publish outcome")
+        return func.HttpResponse(
+            json.dumps({"error": f"Failed to publish: {exc}"}),
+            mimetype="application/json",
+            status_code=500,
+        )
+
+    return func.HttpResponse(
+        json.dumps({"published": True, "topic": topic_name, "status": status}),
         mimetype="application/json",
         status_code=202,
     )

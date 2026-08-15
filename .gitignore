@@ -11,3 +11,4 @@ __azurite*
 .idea/
 node_modules/
 .env
+.azure-deploy-env

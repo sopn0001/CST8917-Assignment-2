@@ -1,11 +1,17 @@
 ### Version B — Logic Apps + Service Bus tests
 ###
-### Part A: Local validation function (no Azure required)
-### Part B: End-to-end via Service Bus queue (requires Azure resources + Logic App)
+### Part A: validate-expense only (instant)
+### Part B: submit-expense → Service Bus queue → Logic App → topic subscriptions
+###
+### After each Part B request:
+###   1. Portal → Logic App "logic-expense-2249083" → Run history
+###   2. Portal → Service Bus topic "expense-outcomes" → subscription counts
+###
+### Note: amounts >= $100 currently Delay 2 min then escalate (no live approve/reject webhook yet)
 ###
 ### Extension: REST Client (VS Code / Cursor)
 
-@baseUrl = http://localhost:7071/api
+@baseUrl = https://func-expense-b-2249083-cc.azurewebsites.net/api
 
 ### =============================================================================
 ### Health
@@ -13,7 +19,7 @@
 GET {{baseUrl}}/health
 
 ### =============================================================================
-### Part A — validate-expense (Azure Function only)
+### Part A — validate-expense (Function only, no Logic App)
 ### =============================================================================
 
 ### Scenario 1: Valid expense under $100 → autoApprove=true
@@ -29,7 +35,7 @@ Content-Type: application/json
   "managerEmail": "manager@example.com"
 }
 
-### Scenario 2/3/4 prep: Valid expense >= $100 → requiresManagerApproval=true
+### Scenario 2 prep: Valid expense >= $100 → requiresManagerApproval=true
 POST {{baseUrl}}/validate-expense
 Content-Type: application/json
 
@@ -42,7 +48,7 @@ Content-Type: application/json
   "managerEmail": "manager@example.com"
 }
 
-### Scenario 5: Missing required fields → validation error (HTTP 400)
+### Scenario 5: Missing required fields → valid=false
 POST {{baseUrl}}/validate-expense
 Content-Type: application/json
 
@@ -51,7 +57,7 @@ Content-Type: application/json
   "amount": 75.00
 }
 
-### Scenario 6: Invalid category → validation error (HTTP 400)
+### Scenario 6: Invalid category → valid=false
 POST {{baseUrl}}/validate-expense
 Content-Type: application/json
 
@@ -65,12 +71,11 @@ Content-Type: application/json
 }
 
 ### =============================================================================
-### Part B — Enqueue to Service Bus (triggers Logic App in Azure)
-### Requires SERVICE_BUS_CONNECTION_STRING in local.settings.json
-### After enqueue: watch Logic App run history + topic subscription counts
+### Part B — Enqueue to Service Bus (triggers Logic App)
+### Watch Run history + topic subscription counts after each send
 ### =============================================================================
 
-### E2E Scenario 1: Auto-approve (< $100)
+### E2E Scenario 1: Auto-approve (< $100) → approved-sub +1 (within ~30s)
 POST {{baseUrl}}/submit-expense
 Content-Type: application/json
 
@@ -83,34 +88,7 @@ Content-Type: application/json
   "managerEmail": "manager@example.com"
 }
 
-### E2E Scenario 2: Manager approval path (>= $100)
-### After Logic App emails the manager, open Approve link (or POST to webhook URL)
-POST {{baseUrl}}/submit-expense
-Content-Type: application/json
-
-{
-  "employeeName": "Bob Rivera",
-  "employeeEmail": "bob.rivera@example.com",
-  "amount": 250.00,
-  "category": "travel",
-  "description": "Flight to Toronto conference",
-  "managerEmail": "manager@example.com"
-}
-
-### E2E Scenario 3: Manager rejection path
-POST {{baseUrl}}/submit-expense
-Content-Type: application/json
-
-{
-  "employeeName": "Carol Nguyen",
-  "employeeEmail": "carol.nguyen@example.com",
-  "amount": 180.00,
-  "category": "equipment",
-  "description": "Standing desk",
-  "managerEmail": "manager@example.com"
-}
-
-### E2E Scenario 4: Escalation (do not click Approve/Reject; wait for Delay timeout)
+### E2E Scenario 4: Escalation (>= $100) → wait ~2 min → escalated-sub +1
 POST {{baseUrl}}/submit-expense
 Content-Type: application/json
 
@@ -123,7 +101,7 @@ Content-Type: application/json
   "managerEmail": "manager@example.com"
 }
 
-### E2E Scenario 5: Missing fields (Logic App should take validation-error path)
+### E2E Scenario 5: Missing fields → Logic App validation false path (notify only)
 POST {{baseUrl}}/submit-expense
 Content-Type: application/json
 
@@ -132,7 +110,7 @@ Content-Type: application/json
   "amount": 75.00
 }
 
-### E2E Scenario 6: Invalid category
+### E2E Scenario 6: Invalid category → Logic App validation false path
 POST {{baseUrl}}/submit-expense
 Content-Type: application/json
 
